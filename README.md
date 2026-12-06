@@ -6,6 +6,8 @@ Originally written by Shorty in 1986/87 on a humble Amiga 1000, overhauled and p
 Crusader brings fast-paced four-castle arcade action to classic Amiga hardware — from a stock 7 MHz 68000 Amiga 500 
 with 512Kb chip- and 512Kb slow-/fastram up to accelerated 68060 machines.
 
+![Crusader In-Game Screenshot](screenshot.png)
+
 ---
 
 ## Features
