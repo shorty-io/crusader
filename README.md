@@ -40,6 +40,7 @@ with 512Kb chip- and 512Kb slow-/fastram up to accelerated 68060 machines.
 
 ### Title & Options Screen
 - **Joystick (Port 2)**, **Keyboard** (Arrow keys + `Space`), or **Mouse (Port 1 + Left Click)** to navigate options and start the game.
+- **`Esc`** exits the game back to AmigaDOS / Workbench (works from the title screen and during gameplay).
 
 ### In-Game Controls
 
