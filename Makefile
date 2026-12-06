@@ -46,4 +46,4 @@ $(BUILD_DIR):
 	mkdir -p $@
 
 clean:
-	rm -fr Crusader Crusader.adf Crusader_HD $(BUILD_DIR)
+	rm -fr Crusader Crusader.adf Crusader_HD Crusader_HD.lha $(BUILD_DIR)

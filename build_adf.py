@@ -877,6 +877,611 @@ def verify_info_file(data: bytes) -> None:
 
 
 # =============================================================================
+# Amiga-compatible LHA Archiver (-lh5- / -lh0-, Level 1 headers)
+# =============================================================================
+
+_LHA_DICBIT = 13
+_LHA_DICSIZ = 1 << _LHA_DICBIT  # 8192
+_LHA_THRESHOLD = 3
+_LHA_MAXMATCH = 256
+_LHA_NC = 255 + _LHA_MAXMATCH + 2 - _LHA_THRESHOLD  # 510
+_LHA_CBIT = 9
+_LHA_NP = _LHA_DICBIT + 1  # 14
+_LHA_PBIT = 4
+_LHA_CODE_BIT = 16
+_LHA_NT = _LHA_CODE_BIT + 3  # 19
+_LHA_TBIT = 5
+
+
+def _build_crc16_table() -> tuple[int, ...]:
+    table = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0xA001 if (c & 1) else (c >> 1)
+        table.append(c)
+    return tuple(table)
+
+
+_CRC16_TABLE = _build_crc16_table()
+
+
+def crc16_arc(data: bytes) -> int:
+    """Computes CRC-16/ARC (IBM, poly 0xA001, init 0x0000) used by LHA."""
+    crc = 0
+    tbl = _CRC16_TABLE
+    for b in data:
+        crc = (crc >> 8) ^ tbl[(crc ^ b) & 0xFF]
+    return crc
+
+
+class _BitWriter:
+    __slots__ = ("out", "buf", "nbits")
+
+    def __init__(self) -> None:
+        self.out = bytearray()
+        self.buf = 0
+        self.nbits = 0
+
+    def put_bits(self, n: int, val: int) -> None:
+        if n == 0:
+            return
+        self.buf = (self.buf << n) | (val & ((1 << n) - 1))
+        self.nbits += n
+        while self.nbits >= 8:
+            self.nbits -= 8
+            self.out.append((self.buf >> self.nbits) & 0xFF)
+        self.buf &= (1 << self.nbits) - 1
+
+    def finish(self) -> bytes:
+        if self.nbits > 0:
+            self.out.append((self.buf << (8 - self.nbits)) & 0xFF)
+            self.buf = 0
+            self.nbits = 0
+        return bytes(self.out)
+
+
+class _BitReader:
+    __slots__ = ("data", "pos", "buf", "nbits", "size")
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.pos = 0
+        self.buf = 0
+        self.nbits = 0
+        self.size = len(data)
+
+    def _fill(self, need: int) -> None:
+        while self.nbits < need:
+            b = self.data[self.pos] if self.pos < self.size else 0
+            self.pos += 1
+            self.buf = (self.buf << 8) | b
+            self.nbits += 8
+
+    def get_bits(self, n: int) -> int:
+        if n == 0:
+            return 0
+        if self.nbits < n:
+            self._fill(n)
+        self.nbits -= n
+        val = (self.buf >> self.nbits) & ((1 << n) - 1)
+        self.buf &= (1 << self.nbits) - 1
+        return val
+
+    def peek_bits(self, n: int) -> int:
+        if self.nbits < n:
+            self._fill(n)
+        return (self.buf >> (self.nbits - n)) & ((1 << n) - 1)
+
+    def drop_bits(self, n: int) -> None:
+        self.nbits -= n
+        self.buf &= (1 << self.nbits) - 1
+
+
+def _huffman_lengths(freqs: list[int], max_bits: int = _LHA_CODE_BIT) -> list[int]:
+    """Length-limited optimal Huffman code lengths via package-merge."""
+    num_syms = len(freqs)
+    active = [(f, s) for s, f in enumerate(freqs) if f > 0]
+    lengths = [0] * num_syms
+    if len(active) <= 1:
+        return lengths
+    active.sort()
+
+    # Package-merge: each item is (weight, list_of_symbol_indices)
+    prev_level: list[tuple[int, list[int]]] = []
+    for _ in range(max_bits):
+        items: list[tuple[int, list[int]]] = [(f, [s]) for f, s in active]
+        # Pair consecutive items from previous level
+        for j in range(0, len(prev_level) - 1, 2):
+            w1, s1 = prev_level[j]
+            w2, s2 = prev_level[j + 1]
+            items.append((w1 + w2, s1 + s2))
+        items.sort(key=lambda x: x[0])
+        prev_level = items
+
+    # Select first 2*len(active) - 2 items from final level
+    for _, syms in prev_level[: 2 * len(active) - 2]:
+        for s in syms:
+            lengths[s] += 1
+    return lengths
+
+
+def _canonical_codes(lengths: list[int]) -> list[int]:
+    """Assigns canonical MSB-first Huffman codes from code lengths."""
+    max_len = max(lengths) if lengths else 0
+    codes = [0] * len(lengths)
+    if max_len == 0:
+        return codes
+    bl_count = [0] * (max_len + 1)
+    for ln in lengths:
+        if ln > 0:
+            bl_count[ln] += 1
+    next_code = [0] * (max_len + 1)
+    code = 0
+    for bits in range(1, max_len + 1):
+        code = (code + bl_count[bits - 1]) << 1
+        next_code[bits] = code
+    for sym, ln in enumerate(lengths):
+        if ln > 0:
+            codes[sym] = next_code[ln]
+            next_code[ln] += 1
+    return codes
+
+
+def _lh5_write_pt_len(bw: _BitWriter, lengths: list[int], nbit: int, i_special: int) -> None:
+    n = len(lengths)
+    while n > 0 and lengths[n - 1] == 0:
+        n -= 1
+    bw.put_bits(nbit, n)
+    if n == 0:
+        # Single-symbol or empty tree: caller passes active symbol in lengths[0] if needed?
+        # Handled explicitly by _lh5_write_pt_len_single below.
+        raise RuntimeError("Use _lh5_write_tree_len for n == 0")
+    i = 0
+    while i < n:
+        k = lengths[i]
+        if k < 7:
+            bw.put_bits(3, k)
+        else:
+            bw.put_bits(3, 7)
+            for _ in range(k - 7):
+                bw.put_bits(1, 1)
+            bw.put_bits(1, 0)
+        i += 1
+        if i == i_special:
+            zeros = 0
+            while zeros < 3 and i < n and lengths[i] == 0:
+                zeros += 1
+                i += 1
+            bw.put_bits(2, zeros)
+
+
+def _lh5_write_tree_len(bw: _BitWriter, freqs: list[int], lengths: list[int],
+                        nbit: int, i_special: int) -> None:
+    active = [s for s, f in enumerate(freqs) if f > 0]
+    if len(active) <= 1:
+        bw.put_bits(nbit, 0)
+        bw.put_bits(nbit, active[0] if active else 0)
+        return
+    _lh5_write_pt_len(bw, lengths, nbit, i_special)
+
+
+def _lh5_encode_block(bw: _BitWriter, tokens: list[tuple[int, int]]) -> None:
+    """Encodes one -lh5- block. Each token is (c_sym, dist_minus_1)."""
+    bw.put_bits(16, len(tokens))
+
+    c_freq = [0] * _LHA_NC
+    p_freq = [0] * _LHA_NP
+    for c_sym, d in tokens:
+        c_freq[c_sym] += 1
+        if c_sym >= 256:
+            p_code = 0 if d == 0 else d.bit_length()
+            p_freq[p_code] += 1
+
+    c_len = _huffman_lengths(c_freq, _LHA_CODE_BIT)
+    c_code = _canonical_codes(c_len)
+    p_len = _huffman_lengths(p_freq, _LHA_CODE_BIT)
+    p_code_tbl = _canonical_codes(p_len)
+
+    # Determine trimmed length of c_len and build RLE stream for T-tree
+    c_active = [s for s, f in enumerate(c_freq) if f > 0]
+    if len(c_active) <= 1:
+        # Empty T-tree (single dummy symbol 0) and single-symbol C-tree
+        bw.put_bits(_LHA_TBIT, 0)
+        bw.put_bits(_LHA_TBIT, 0)
+        bw.put_bits(_LHA_CBIT, 0)
+        bw.put_bits(_LHA_CBIT, c_active[0] if c_active else 0)
+    else:
+        n_c = _LHA_NC
+        while n_c > 0 and c_len[n_c - 1] == 0:
+            n_c -= 1
+        t_ops: list[tuple[int, int, int]] = []  # (t_sym, extra_bits, extra_val)
+        t_freq = [0] * _LHA_NT
+        i = 0
+        while i < n_c:
+            k = c_len[i]
+            if k == 0:
+                run = 1
+                while i + run < n_c and c_len[i + run] == 0:
+                    run += 1
+                i += run
+                while run > 0:
+                    if run <= 2:
+                        for _ in range(run):
+                            t_ops.append((0, 0, 0))
+                            t_freq[0] += 1
+                        run = 0
+                    elif run <= 18:
+                        t_ops.append((1, 4, run - 3))
+                        t_freq[1] += 1
+                        run = 0
+                    elif run == 19:
+                        t_ops.append((0, 0, 0))
+                        t_freq[0] += 1
+                        t_ops.append((1, 4, 15))
+                        t_freq[1] += 1
+                        run = 0
+                    else:
+                        chunk = min(run, 531)
+                        t_ops.append((2, _LHA_CBIT, chunk - 20))
+                        t_freq[2] += 1
+                        run -= chunk
+            else:
+                sym = k + 2
+                t_ops.append((sym, 0, 0))
+                t_freq[sym] += 1
+                i += 1
+
+        t_len = _huffman_lengths(t_freq, _LHA_CODE_BIT)
+        t_code = _canonical_codes(t_len)
+        _lh5_write_tree_len(bw, t_freq, t_len, _LHA_TBIT, 3)
+
+        bw.put_bits(_LHA_CBIT, n_c)
+        for t_sym, ebits, eval_ in t_ops:
+            if t_len[t_sym] > 0:
+                bw.put_bits(t_len[t_sym], t_code[t_sym])
+            if ebits > 0:
+                bw.put_bits(ebits, eval_)
+
+    # Write P-tree
+    _lh5_write_tree_len(bw, p_freq, p_len, _LHA_PBIT, -1)
+
+    # Emit tokens
+    for c_sym, d in tokens:
+        if c_len[c_sym] > 0:
+            bw.put_bits(c_len[c_sym], c_code[c_sym])
+        if c_sym >= 256:
+            p = 0 if d == 0 else d.bit_length()
+            if p_len[p] > 0:
+                bw.put_bits(p_len[p], p_code_tbl[p])
+            if p > 1:
+                bw.put_bits(p - 1, d & ((1 << (p - 1)) - 1))
+
+
+def lh5_compress(data: bytes, block_tokens: int = 16384) -> bytes:
+    """Compresses bytes using LHA -lh5- (8 KB LZSS + canonical Huffman)."""
+    n = len(data)
+    if n == 0:
+        return b""
+
+    bw = _BitWriter()
+    tokens: list[tuple[int, int]] = []
+    head: dict[bytes, list[int]] = {}
+    i = 0
+    while i < n:
+        best_len = 0
+        best_dist = 0
+        if i + 3 <= n:
+            key = data[i : i + 3]
+            prevs = head.get(key)
+            if prevs:
+                lim = min(_LHA_MAXMATCH, n - i)
+                for p in reversed(prevs[-32:]):
+                    dist = i - p
+                    if dist > _LHA_DICSIZ:
+                        break
+                    if best_len >= 3 and data[p + best_len] != data[i + best_len]:
+                        continue
+                    ml = 3
+                    while ml < lim and data[p + ml] == data[i + ml]:
+                        ml += 1
+                    if ml > best_len:
+                        best_len = ml
+                        best_dist = dist
+                        if best_len == lim:
+                            break
+        if best_len >= _LHA_THRESHOLD:
+            tokens.append((best_len + 253, best_dist - 1))
+            end_k = min(i + best_len, n - 2)
+            for k in range(i, end_k):
+                lst = head.setdefault(data[k : k + 3], [])
+                lst.append(k)
+            i += best_len
+        else:
+            tokens.append((data[i], 0))
+            if i + 3 <= n:
+                head.setdefault(data[i : i + 3], []).append(i)
+            i += 1
+
+        if len(tokens) >= block_tokens:
+            _lh5_encode_block(bw, tokens)
+            tokens.clear()
+
+    if tokens:
+        _lh5_encode_block(bw, tokens)
+    return bw.finish()
+
+
+def _build_decode_tree(lengths: list[int], single_sym: int) -> tuple[int, dict[tuple[int, int], int]]:
+    """Builds a simple (length, code) -> symbol lookup for -lh5- verification."""
+    if all(ln == 0 for ln in lengths):
+        return (single_sym, {})
+    codes = _canonical_codes(lengths)
+    table = {(ln, codes[s]): s for s, ln in enumerate(lengths) if ln > 0}
+    return (-1, table)
+
+
+def _decode_sym(br: _BitReader, tree: tuple[int, dict[tuple[int, int], int]]) -> int:
+    single, table = tree
+    if single >= 0:
+        return single
+    code = 0
+    for ln in range(1, _LHA_CODE_BIT + 1):
+        code = (code << 1) | br.get_bits(1)
+        sym = table.get((ln, code))
+        if sym is not None:
+            return sym
+    raise ValueError("Invalid Huffman code in -lh5- stream")
+
+
+def _lh5_read_pt_len(br: _BitReader, nn: int, nbit: int, i_special: int) -> tuple[int, dict[tuple[int, int], int]]:
+    n = br.get_bits(nbit)
+    if n == 0:
+        return (br.get_bits(nbit), {})
+    lengths = [0] * nn
+    i = 0
+    while i < n:
+        c = br.get_bits(3)
+        if c == 7:
+            while br.get_bits(1):
+                c += 1
+        lengths[i] = c
+        i += 1
+        if i == i_special:
+            skip = br.get_bits(2)
+            for _ in range(skip):
+                lengths[i] = 0
+                i += 1
+    return _build_decode_tree(lengths, 0)
+
+
+def lh5_decompress(comp: bytes, orig_size: int) -> bytes:
+    """Decompresses an LHA -lh5- stream (used for round-trip verification)."""
+    if orig_size == 0:
+        return b""
+    br = _BitReader(comp)
+    out = bytearray()
+    while len(out) < orig_size:
+        blocksize = br.get_bits(16)
+        t_tree = _lh5_read_pt_len(br, _LHA_NT, _LHA_TBIT, 3)
+        n_c = br.get_bits(_LHA_CBIT)
+        if n_c == 0:
+            c_tree: tuple[int, dict[tuple[int, int], int]] = (br.get_bits(_LHA_CBIT), {})
+        else:
+            c_len = [0] * _LHA_NC
+            i = 0
+            while i < n_c:
+                c = _decode_sym(br, t_tree)
+                if c <= 2:
+                    if c == 0:
+                        run = 1
+                    elif c == 1:
+                        run = br.get_bits(4) + 3
+                    else:
+                        run = br.get_bits(_LHA_CBIT) + 20
+                    i += run
+                else:
+                    c_len[i] = c - 2
+                    i += 1
+            c_tree = _build_decode_tree(c_len, 0)
+        p_tree = _lh5_read_pt_len(br, _LHA_NP, _LHA_PBIT, -1)
+
+        for _ in range(blocksize):
+            if len(out) >= orig_size:
+                break
+            c = _decode_sym(br, c_tree)
+            if c < 256:
+                out.append(c)
+            else:
+                length = c - 253
+                p = _decode_sym(br, p_tree)
+                if p == 0:
+                    d = 0
+                elif p == 1:
+                    d = 1
+                else:
+                    d = (1 << (p - 1)) | br.get_bits(p - 1)
+                dist = d + 1
+                for _ in range(length):
+                    out.append(out[-dist])
+    return bytes(out[:orig_size])
+
+
+def _dos_datetime(ts: float) -> tuple[int, int]:
+    dt = datetime.datetime.fromtimestamp(ts)
+    year = max(1980, min(2107, dt.year))
+    dos_time = ((dt.hour & 0x1F) << 11) | ((dt.minute & 0x3F) << 5) | ((dt.second // 2) & 0x1F)
+    dos_date = (((year - 1980) & 0x7F) << 9) | ((dt.month & 0x0F) << 5) | (dt.day & 0x1F)
+    return dos_time, dos_date
+
+
+def _build_lha_level1_entry(rel_path: str, raw_data: bytes, mtime: float,
+                            compress: bool = True) -> tuple[bytes, bytes]:
+    """Builds a Level 1 Amiga LHA entry (header + packed payload)."""
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    basename = parts[-1].encode("ascii")
+    dir_parts = parts[:-1]
+
+    method = b"-lh0-"
+    packed = raw_data
+    if compress and len(raw_data) > 0:
+        cand = lh5_compress(raw_data)
+        if len(cand) < len(raw_data):
+            method = b"-lh5-"
+            packed = cand
+
+    data_crc = crc16_arc(raw_data)
+    dos_time, dos_date = _dos_datetime(mtime)
+
+    # Extended headers:
+    #   0x00: common header CRC-16 (2 bytes, patched after full header assembly)
+    #   0x02: directory path components separated & terminated by 0xFF
+    ext_specs: list[tuple[int, bytes]] = [(0x00, b"\x00\x00")]
+    if dir_parts:
+        dir_payload = b"\xff".join(p.encode("ascii") for p in dir_parts) + b"\xff"
+        ext_specs.append((0x02, dir_payload))
+
+    # Each extended header is: ext_type(1) + payload + next_ext_size(2)
+    ext_sizes = [1 + len(payload) + 2 for _, payload in ext_specs]
+    first_ext_size = ext_sizes[0] if ext_sizes else 0
+    total_ext_size = sum(ext_sizes)
+
+    skip_size = len(packed) + total_ext_size
+    base_body = struct.pack(
+        "<5sIIHHBBB",
+        method,
+        skip_size,
+        len(raw_data),
+        dos_time,
+        dos_date,
+        0x20,  # reserved constant in Level 1
+        0x01,  # header level 1
+        len(basename),
+    ) + basename + struct.pack("<HBH", data_crc, ord("A"), first_ext_size)
+
+    base_header = bytes([len(base_body), sum(base_body) & 0xFF]) + base_body
+
+    ext_blob = bytearray()
+    crc_patch_offset = len(base_header) + 1  # right after ext_type 0x00
+    for idx, (ext_type, payload) in enumerate(ext_specs):
+        next_sz = ext_sizes[idx + 1] if idx + 1 < len(ext_specs) else 0
+        ext_blob.append(ext_type)
+        ext_blob.extend(payload)
+        ext_blob.extend(struct.pack("<H", next_sz))
+
+    full_header = bytearray(base_header) + ext_blob
+    hdr_crc = crc16_arc(bytes(full_header))
+    struct.pack_into("<H", full_header, crc_patch_offset, hdr_crc)
+    return bytes(full_header) + packed, method
+
+
+def verify_lha(archive_bytes: bytes, expected_files: dict[str, bytes]) -> None:
+    """Parses & round-trip verifies every entry in an LHA Level 1 archive."""
+    pos = 0
+    n = len(archive_bytes)
+    found: dict[str, bytes] = {}
+
+    while pos < n:
+        hsize = archive_bytes[pos]
+        if hsize == 0:
+            pos += 1
+            break
+        hsum = archive_bytes[pos + 1]
+        base_body = archive_bytes[pos + 2 : pos + 2 + hsize]
+        assert (sum(base_body) & 0xFF) == hsum, "LHA base header checksum mismatch"
+
+        method, skip_size, orig_size, _, _, _, level, name_len = struct.unpack_from("<5sIIHHBBB", base_body, 0)
+        assert level == 1, f"Unexpected LHA header level: {level}"
+        basename = base_body[20 : 20 + name_len].decode("ascii")
+        data_crc, os_id, next_ext = struct.unpack_from("<HBH", base_body, 20 + name_len)
+        assert os_id == ord("A"), f"Unexpected LHA OS ID: {os_id:#x}"
+
+        ext_start = pos + 2 + hsize
+        ext_pos = ext_start
+        dir_path = ""
+        stored_hdr_crc = None
+        crc_field_rel = None
+        while next_ext > 0:
+            ext_data = archive_bytes[ext_pos : ext_pos + next_ext]
+            ext_type = ext_data[0]
+            payload = ext_data[1:-2]
+            if ext_type == 0x00 and len(payload) >= 2:
+                stored_hdr_crc = struct.unpack_from("<H", payload, 0)[0]
+                crc_field_rel = (ext_pos - pos) + 1
+            elif ext_type == 0x02:
+                dir_path = "/".join(p.decode("ascii") for p in payload.split(b"\xff") if p)
+            ext_pos += next_ext
+            next_ext = struct.unpack_from("<H", ext_data, len(ext_data) - 2)[0]
+
+        if stored_hdr_crc is not None and crc_field_rel is not None:
+            hdr_copy = bytearray(archive_bytes[pos:ext_pos])
+            hdr_copy[crc_field_rel] = 0
+            hdr_copy[crc_field_rel + 1] = 0
+            assert crc16_arc(bytes(hdr_copy)) == stored_hdr_crc, f"LHA header CRC mismatch for {basename}"
+
+        ext_total = ext_pos - ext_start
+        packed_size = skip_size - ext_total
+        packed = archive_bytes[ext_pos : ext_pos + packed_size]
+        pos = ext_pos + packed_size
+
+        if method == b"-lh0-":
+            unpacked = packed
+        elif method == b"-lh5-":
+            unpacked = lh5_decompress(packed, orig_size)
+        else:
+            raise AssertionError(f"Unsupported LHA method: {method!r}")
+
+        assert len(unpacked) == orig_size, f"LHA size mismatch for {basename}"
+        assert crc16_arc(unpacked) == data_crc, f"LHA data CRC mismatch for {basename}"
+        full_rel = f"{dir_path}/{basename}" if dir_path else basename
+        found[full_rel] = unpacked
+
+    assert pos == n, f"Trailing bytes after LHA terminator: {pos} != {n}"
+    assert set(found.keys()) == set(expected_files.keys()), (
+        f"LHA file set mismatch: {set(found.keys()) ^ set(expected_files.keys())}"
+    )
+    for k, exp in expected_files.items():
+        assert found[k] == exp, f"LHA payload mismatch for '{k}'"
+
+
+def build_lha_from_dir(src_dir: str, out_lha: str, root_name: str | None = None,
+                       compress: bool = True) -> tuple[int, int, int]:
+    """Creates & verifies an Amiga-compatible LHA archive of src_dir."""
+    norm_dir = os.path.normpath(src_dir)
+    prefix = root_name if root_name is not None else os.path.basename(norm_dir)
+
+    archive = bytearray()
+    expected: dict[str, bytes] = {}
+    total_raw = 0
+    lh5_count = 0
+
+    for dirpath, dirnames, filenames in os.walk(norm_dir):
+        dirnames.sort()
+        filenames.sort()
+        for fname in filenames:
+            full_path = os.path.join(dirpath, fname)
+            rel_inside = os.path.relpath(full_path, norm_dir).replace("\\", "/")
+            arc_path = f"{prefix}/{rel_inside}" if prefix else rel_inside
+            with open(full_path, "rb") as f:
+                raw = f.read()
+            mtime = os.path.getmtime(full_path)
+            entry_bytes, method = _build_lha_level1_entry(arc_path, raw, mtime, compress=compress)
+            archive.extend(entry_bytes)
+            expected[arc_path] = raw
+            total_raw += len(raw)
+            if method == b"-lh5-":
+                lh5_count += 1
+
+    archive.append(0x00)  # LHA end-of-archive marker
+    archive_bytes = bytes(archive)
+    verify_lha(archive_bytes, expected)
+
+    with open(out_lha, "wb") as f:
+        f.write(archive_bytes)
+    return len(expected), total_raw, len(archive_bytes)
+
+
+# =============================================================================
 # Main CLI
 # =============================================================================
 
@@ -888,6 +1493,9 @@ def main() -> int:
     parser.add_argument("--no-boot", action="store_true", help="Create a non-bootable data disk (no Startup-Sequence)")
     parser.add_argument("--no-compress", action="store_true", help="Do not CRZP-compress assets")
     parser.add_argument("--hd-dir", default=None, help="Also export a packed HD installation to this folder (all 25 mods)")
+    parser.add_argument("--hd-lha", default=None,
+                        help="Output LHA archive path for --hd-dir (default: <hd-dir>.lha)")
+    parser.add_argument("--no-lha", action="store_true", help="Skip creating an LHA archive when --hd-dir is used")
     parser.add_argument("--label", default="Crusader", help="AmigaDOS volume label (default: Crusader)")
     args = parser.parse_args()
 
@@ -922,6 +1530,11 @@ def main() -> int:
         print(f"Packed HD install written to '{args.hd_dir}' "
               f"(including Crusader.info [{len(info_bytes)} bytes]; "
               f"assets: {hd_raw:,} -> {hd_packed:,} bytes, {hd_packed * 100.0 / hd_raw:.1f}%).")
+        if not args.no_lha:
+            out_lha = args.hd_lha or f"{os.path.normpath(args.hd_dir)}.lha"
+            n_files, lha_raw, lha_size = build_lha_from_dir(args.hd_dir, out_lha)
+            print(f"Created & verified '{out_lha}' ({n_files} files: "
+                  f"{lha_raw:,} -> {lha_size:,} bytes, {lha_size * 100.0 / lha_raw:.1f}%).")
 
     # 2. Build bootable 880 KB DD ADF
     disk = AmigaDOSDisk(label=args.label, ffs=ffs, bootable=bootable)

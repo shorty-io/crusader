@@ -84,7 +84,8 @@ make adf
 # Build a bootable 880 KB DD FFS floppy image (Crusader.adf, Kickstart 2.0+)
 make adf-ffs
 
-# Build Crusader.adf and export a packed hard-disk install to Crusader_HD/
+# Build Crusader.adf, export a packed hard-disk install to Crusader_HD/,
+# and package it as an Amiga-compatible LHA archive (Crusader_HD.lha)
 # (includes Crusader.info and all 25 gameplay MOD tracks)
 make hd
 

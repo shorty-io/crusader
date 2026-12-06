@@ -9,6 +9,7 @@ mods/
 __pycache__/
 build/
 Crusader_HD/
+Crusader_HD.lha
 ._.DS_Store
 .clang-format
 .cproject
