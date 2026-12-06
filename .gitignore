@@ -1,0 +1,23 @@
+# Exclude a specific folder completely (add a trailing slash)
+scratch/
+scratch_helmets/
+workingbob/
+art/
+mods/
+.vscode/
+.metadata/
+__pycache__/
+build/
+Crusader_HD/
+._.DS_Store
+.clang-format
+.cproject
+.DS_Store
+.info
+.project
+Crusader.code-workspace
+debug.log
+Scores
+org.eclipse.cdt.core.prefs
+Crusader
+Crusader.adf
