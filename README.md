@@ -62,6 +62,7 @@ with 512Kb chip- and 512Kb slow-/fastram up to accelerated 68060 machines.
 ## System Requirements
 
 - **Hardware**: Any Classic Amiga (OCS, ECS, or AGA; 68000–68060)
+- **Memory**: 512 KB Chip RAM + 512 KB Slow/Fast RAM (minimum)
 - **Video**: PAL or NTSC
 - **OS**: Kickstart 1.3 or higher (OFS floppy for Kickstart 1.3+, FFS floppy for Kickstart 2.0+, or launched from Workbench / CLI on hard disk)
 
