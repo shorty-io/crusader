@@ -1,10 +1,10 @@
-# crusader
-Crusader is a warlords style castle defense game for Amigas
 # Crusader
 
 **Crusader** is a *Warlords*-style castle defense game for the Commodore Amiga.
 
-Originally written by Shorty in 1986/87 on a humble Amiga 1000, and overhauled and polished in 2020–2026, Crusader brings fast-paced four-castle arcade action to classic Amiga hardware — from a stock 7 MHz 68000 Amiga 500 up to accelerated 68060 machines.
+Originally written by Shorty in 1986/87 on a humble Amiga 1000, overhauled and polished during 2020–2026. 
+Crusader brings fast-paced four-castle arcade action to classic Amiga hardware — from a stock 7 MHz 68000 Amiga 500 
+with 512Kb chip- and 512Kb slow-/fastram up to accelerated 68060 machines.
 
 ---
 
